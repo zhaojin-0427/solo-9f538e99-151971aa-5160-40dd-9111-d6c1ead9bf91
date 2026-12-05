@@ -6,16 +6,25 @@ The page itself is fully client-side; the server only:
     before the client spends a full-size decode on them.
 
 No uploaded image is ever written to disk or retained.
+
+Set VALIDATE_DELAY_MS to add a fixed response delay to /api/validate — a
+demo aid for observing the page's two-in-flight upload behaviour (queued,
+reused and cancelled uploads become visible in the panel indicators).
 """
 
 from __future__ import annotations
 
+import os
 import struct
+import time
 
 from flask import Flask, jsonify, render_template, request
 
 # 64 MiB cap per upload: a full-size stop-motion frame is nowhere near that.
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+
+# Fixed /api/validate response delay in milliseconds (0 = disabled). Demo only.
+VALIDATE_DELAY_MS = int(os.environ.get("VALIDATE_DELAY_MS", "0") or 0)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 VALID_BIT_DEPTHS = {1, 2, 4, 8, 16}
@@ -89,6 +98,8 @@ def create_app() -> Flask:
 
     @app.post("/api/validate")
     def api_validate():
+        if VALIDATE_DELAY_MS > 0:
+            time.sleep(VALIDATE_DELAY_MS / 1000.0)
         role = (request.form.get("role") or "").lower()
         if role not in ("ref", "try"):
             return jsonify(ok=False, reason="缺少 role 参数（ref/try）"), 400
@@ -99,7 +110,15 @@ def create_app() -> Flask:
         try:
             info = validate_png(data)
         except PngValidationError as exc:
+            app.logger.info(
+                "validate role=%s name=%r size=%d ok=False reason=%s",
+                role, upload.filename, len(data), exc,
+            )
             return jsonify(ok=False, reason=str(exc), role=role), 422
+        app.logger.info(
+            "validate role=%s name=%r size=%d ok=True",
+            role, upload.filename, len(data),
+        )
         return jsonify(ok=True, role=role, size_bytes=len(data), **info)
 
     @app.errorhandler(413)

@@ -70,7 +70,8 @@ class FakeFormData {
 function makeEnvironment(options = {}) {
   const ids = [
     'file-ref', 'file-try', 'canvas-ref', 'canvas-try', 'hint-ref', 'hint-try',
-    'clear-ref', 'clear-try', 'marks-ref', 'marks-try', 'apply', 'opacity',
+    'clear-ref', 'clear-try', 'marks-ref', 'marks-try', 'upload-state-ref',
+    'upload-state-try', 'apply', 'opacity',
     'opacity-value', 'status', 'stage', 'layer-ref', 'layer-try',
     'transform-info', 'info-scale', 'info-rotate', 'info-translate',
     'info-residual',
@@ -110,25 +111,67 @@ function makeEnvironment(options = {}) {
     return bitmap;
   };
 
-  const fetchCalls = [];
-  const fetch = async (_url, init) => {
-    fetchCalls.push(init);
-    if (options.gateFactory) await options.gateFactory();
-    const file = init.body && init.body.get ? init.body.get('image') : null;
-    const reject = options.rejectOnCall && options.rejectOnCall(fetchCalls.length, file);
-    if (reject) {
-      return {
-        ok: false,
-        status: 422,
-        json: async () => ({ ok: false, reason: '服务端拒绝：' + (file && file.name) }),
-      };
-    }
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, width: file.width, height: file.height }),
-    };
+  const abortError = () => {
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    return err;
   };
+
+  // Default fake upload endpoint. Records every started upload by file name,
+  // honours AbortSignal (a cancelled upload rejects instead of responding),
+  // and tracks the real on-the-wire concurrency for the two-in-flight cap.
+  const fetchCalls = [];
+  const uploadLog = [];
+  let wireInFlight = 0;
+  let wirePeak = 0;
+  const awaitControls = (init) => {
+    const waits = [];
+    if (options.gateFactory) waits.push(Promise.resolve(options.gateFactory()));
+    if (options.fetchDelay) {
+      waits.push(new Promise((r) => setTimeout(r, options.fetchDelay)));
+    }
+    if (!waits.length) {
+      if (init.signal && init.signal.aborted) return Promise.reject(abortError());
+      return Promise.resolve();
+    }
+    const all = Promise.all(waits);
+    if (!init.signal) return all.then(() => {});
+    return Promise.race([
+      all,
+      new Promise((_, reject) => {
+        if (init.signal.aborted) reject(abortError());
+        else init.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+      }),
+    ]).then(() => {
+      if (init.signal.aborted) throw abortError();
+    });
+  };
+  const defaultFetch = async (_url, init) => {
+    const file = init.body && init.body.get ? init.body.get('image') : null;
+    fetchCalls.push(init);
+    uploadLog.push(file && file.name);
+    wireInFlight += 1;
+    wirePeak = Math.max(wirePeak, wireInFlight);
+    try {
+      await awaitControls(init);
+      const reject = options.rejectUpload && options.rejectUpload(file);
+      if (reject) {
+        return {
+          ok: false,
+          status: 422,
+          json: async () => ({ ok: false, reason: '服务端拒绝：' + (file && file.name) }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, width: file.width, height: file.height }),
+      };
+    } finally {
+      wireInFlight -= 1;
+    }
+  };
+  const fetch = options.fetch || defaultFetch;
 
   const sandbox = {
     console,
@@ -141,6 +184,7 @@ function makeEnvironment(options = {}) {
     Math,
     JSON,
     Error,
+    AbortController,
     FormData: FakeFormData,
     OverlayCore: core,
     createImageBitmap,
@@ -171,6 +215,8 @@ function makeEnvironment(options = {}) {
       get liveBitmapCount() { return liveBitmaps.size; },
       get peak() { return peak; },
       get fetchCalls() { return fetchCalls.length; },
+      get uploadLog() { return uploadLog.slice(); },
+      get wirePeak() { return wirePeak; },
       closedBitmapIds: () => Array.from(liveBitmaps.keys()),
     },
     chooseFile(role, file) {
@@ -188,13 +234,15 @@ function makeEnvironment(options = {}) {
       const refFile = goodFile(p.ref, p.w, 300);
       const tryFile = goodFile(p.try, p.w, 300);
       this.overlay.pending.ref = {
-        file: refFile, width: p.w, height: 300, previewScale: 0.9,
+        role: 'ref', file: refFile, width: p.w, height: 300, previewScale: 0.9,
         marks: p.rm.map((x) => ({ ...x })),
       };
       this.overlay.pending.try = {
-        file: tryFile, width: p.w, height: 300, previewScale: 0.9,
+        role: 'try', file: tryFile, width: p.w, height: 300, previewScale: 0.9,
         marks: p.tm.map((x) => ({ ...x })),
       };
+      // Replacing the picks re-evaluates which uploads are still worth keeping.
+      this.overlay.refreshRetention();
     },
     async waitForPreview(role) {
       const deadline = Date.now() + 2000;
@@ -202,6 +250,16 @@ function makeEnvironment(options = {}) {
         await new Promise((r) => setTimeout(r, 5));
       }
       if (!this.overlay.pending[role]) throw new Error('preview for ' + role + ' never loaded');
+    },
+    async waitForPick(role, name) {
+      const deadline = Date.now() + 2000;
+      const current = () => this.overlay.pending[role];
+      while ((!current() || current().file.name !== name) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      if (!current() || current().file.name !== name) {
+        throw new Error('pick ' + name + ' for ' + role + ' never loaded');
+      }
     },
     statusText() { return elements.get('status').textContent; },
     statusKind() { return elements.get('status').className; },
@@ -213,13 +271,13 @@ const goodFile = (name, width = 400, height = 300) =>
 const refMarks = [{ x: 90, y: 80 }, { x: 300, y: 210 }];
 const tryMarks = [{ x: 120, y: 60 }, { x: 250, y: 240 }];
 
-async function settle() {
+async function settle(ms = 90) {
   // The decode chain is microtask-driven; flush microtasks first so chained
-  // previews actually run, then allow any decode-delay timers to elapse.
+  // previews actually run, then allow any decode/fetch-delay timers to elapse.
   for (let i = 0; i < 10; i += 1) {
     await Promise.resolve();
   }
-  await new Promise((r) => setTimeout(r, 90));
+  await new Promise((r) => setTimeout(r, ms));
   for (let i = 0; i < 10; i += 1) {
     await Promise.resolve();
   }
@@ -269,19 +327,21 @@ await test('coincident marks reject the pair and leave no overlay behind', async
   env.chooseFile('ref', goodFile('b-ref.png'));
   env.chooseFile('try', goodFile('b-try.png'));
   await settle();
+  // Picks are validated eagerly, so both uploads already happened at selection.
+  assert.equal(env.stats.fetchCalls, 2, 'eager validation uploads each pick once');
   env.setMarks('ref', [{ x: 10, y: 10 }, { x: 10.4, y: 10 }]);
   env.setMarks('try', tryMarks);
   env.clickApply();
   await settle();
   assert.equal(env.overlay.committed, null);
   assert.ok(env.statusText().includes('参考帧的两个标记重合'));
-  assert.equal(env.stats.fetchCalls, 0, 'no server call before mark validation');
+  assert.equal(env.stats.fetchCalls, 2, 'mark validation adds no server calls');
 });
 
 await test('server-rejected image explains the reason and keeps the old overlay', async () => {
-  // Calls 1-2 validate the first healthy pair; call 4 rejects the second try.
+  // The server rejects any upload of the bad test-shot file.
   const env = makeEnvironment({
-    rejectOnCall: (n, file) => n === 4 && file && file.name === 'c-try.png',
+    rejectUpload: (file) => file && file.name === 'c-try-bad.png',
   });
   env.chooseFile('ref', goodFile('c-ref.png'));
   env.chooseFile('try', goodFile('c-try.png'));
@@ -295,7 +355,7 @@ await test('server-rejected image explains the reason and keeps the old overlay'
 
   // Second pair with a bad test-shot image.
   env.chooseFile('ref', goodFile('d-ref.png'));
-  env.chooseFile('try', goodFile('c-try.png'));
+  env.chooseFile('try', goodFile('c-try-bad.png'));
   await settle();
   env.setMarks('ref', [{ x: 1, y: 1 }, { x: 2, y: 2 }]);
   env.setMarks('try', [{ x: 3, y: 3 }, { x: 4, y: 4 }]);
@@ -305,6 +365,11 @@ await test('server-rejected image explains the reason and keeps the old overlay'
   assert.ok(env.statusText().includes('试拍帧图片无效'));
   assert.ok(env.statusText().includes('服务端拒绝'));
   assert.equal(env.stats.liveBitmapCount, 0, 'no bitmaps linger after a rejected swap');
+  // The healthy reference frame was uploaded exactly once; only the bad test
+  // shot was retried (once eagerly, once at submit).
+  const uploads = env.stats.uploadLog;
+  assert.equal(uploads.filter((n) => n === 'd-ref.png').length, 1);
+  assert.equal(uploads.filter((n) => n === 'c-try-bad.png').length, 2);
 });
 
 await test('interleaved swaps: only the last selection commits', async () => {
@@ -359,6 +424,14 @@ function createGate() {
   };
 }
 function tick() { return new Promise((r) => setTimeout(r, 1)); }
+
+async function waitFor(cond, what) {
+  const deadline = Date.now() + 2000;
+  while (!cond() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  if (!cond()) throw new Error('timed out waiting for ' + what);
+}
 
 await test('latest of rapid choices failing keeps the last successful overlay', async () => {
   // First a healthy overlay exists; then the newest choice carries a bad image.
@@ -450,6 +523,224 @@ await test('a failed preview does not poison the shared decode lock for a later 
   env.clickApply();
   await settle();
   assert.ok(env.overlay.committed, 'swap still works after a failed preview');
+  assert.ok(env.statusKind().includes('ok'));
+});
+
+// ---- upload-validation reuse, two-in-flight cap and preemption -------------
+
+await test('re-marking or swapping only the test shot reuses the reference upload', async () => {
+  const env = makeEnvironment();
+  env.chooseFile('ref', goodFile('keep-ref.png'));
+  env.chooseFile('try', goodFile('try-1.png'));
+  await settle();
+  env.setMarks('ref', refMarks);
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  await settle();
+  assert.ok(env.overlay.committed, 'first pair commits');
+  assert.deepEqual(env.stats.uploadLog, ['keep-ref.png', 'try-1.png']);
+
+  // Re-mark the reference and swap ONLY the test shot.
+  env.setMarks('ref', [{ x: 95, y: 85 }, { x: 290, y: 200 }]);
+  env.chooseFile('try', goodFile('try-2.png'));
+  await env.waitForPick('try', 'try-2.png');
+  await settle();
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  // Both validations are already cached, so the submit does not wait for uploads.
+  assert.ok(env.statusText().includes('直接试解码'), 'cached pair skips upload wait: ' + env.statusText());
+  await settle();
+
+  assert.ok(env.statusKind().includes('ok'), 'second swap commits: ' + env.statusText());
+  const uploads = env.stats.uploadLog;
+  assert.equal(uploads.filter((n) => n === 'keep-ref.png').length, 1,
+    'reference frame must not be re-uploaded after re-marking');
+  assert.equal(uploads.filter((n) => n === 'try-1.png').length, 1);
+  assert.equal(uploads.filter((n) => n === 'try-2.png').length, 1,
+    'only the new test shot is uploaded');
+  assert.equal(uploads.length, 3, 'no duplicate uploads at all');
+});
+
+await test('re-picking the same file name validates it again', async () => {
+  const env = makeEnvironment();
+  env.chooseFile('ref', goodFile('same-ref.png'));
+  env.chooseFile('try', goodFile('same-try.png'));
+  await settle();
+  env.setMarks('ref', refMarks);
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  await settle();
+  assert.ok(env.overlay.committed);
+
+  // Same name, but a new pick is a new selection and must be re-validated.
+  env.chooseFile('ref', goodFile('same-ref.png'));
+  await env.waitForPick('ref', 'same-ref.png');
+  await settle();
+  assert.equal(env.stats.uploadLog.filter((n) => n === 'same-ref.png').length, 2,
+    'a re-picked file is uploaded again even with the same name');
+
+  env.setMarks('ref', refMarks);
+  env.clickApply();
+  await settle();
+  assert.ok(env.statusKind().includes('ok'));
+  assert.equal(env.stats.uploadLog.filter((n) => n === 'same-try.png').length, 1,
+    'the untouched test shot is still not re-uploaded');
+});
+
+await test('full upload slots: swapping only the test shot preempts the old upload', async () => {
+  // Per-file gates hold every upload until the test opens it. Both slots are
+  // busy when the second submission arrives, which must cancel the stale test
+  // shot's upload and send the new one BEFORE the old one could respond.
+  const gates = new Map();
+  const started = [];
+  const aborted = [];
+  let wireNow = 0;
+  let wireMax = 0;
+  const gatedFetch = (_url, init) => {
+    const file = init.body.get('image');
+    const name = file.name;
+    started.push(name);
+    wireNow += 1;
+    wireMax = Math.max(wireMax, wireNow);
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        gates.delete(name);
+        if (init.signal) init.signal.removeEventListener('abort', onAbort);
+      };
+      const open = () => {
+        cleanup();
+        wireNow -= 1;
+        resolve({
+          ok: true, status: 200,
+          json: async () => ({ ok: true, width: file.width, height: file.height }),
+        });
+      };
+      const onAbort = () => {
+        cleanup();
+        wireNow -= 1;
+        aborted.push(name);
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      gates.set(name, open);
+      if (init.signal) {
+        if (init.signal.aborted) onAbort();
+        else init.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  };
+  const env = makeEnvironment({ fetch: gatedFetch });
+
+  env.chooseFile('ref', goodFile('busy-ref.png'));
+  env.chooseFile('try', goodFile('busy-try-1.png'));
+  await waitFor(() => started.length >= 2, 'first two uploads to start');
+  assert.equal(env.overlay.uploads.inFlight, 2, 'both upload slots busy');
+
+  // First submission keeps both uploads needed (deduped, not re-sent).
+  env.setMarks('ref', refMarks);
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  await tick();
+  assert.equal(started.length, 2, 'submitting the same pair starts no new uploads');
+
+  // Pick a new test shot: its eager upload must queue behind the busy slots.
+  env.chooseFile('try', goodFile('busy-try-2.png', 430, 300));
+  await env.waitForPick('try', 'busy-try-2.png');
+  await tick();
+  assert.equal(started.length, 2, 'no slot for the new test shot yet');
+  assert.equal(env.overlay.uploads.queued, 1, 'new test shot waits for a slot');
+
+  // Submit again: only the test shot changed. The reference upload is reused,
+  // the stale test-shot upload is cancelled, and the new one goes out at once.
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  await tick();
+  assert.deepEqual(started, ['busy-ref.png', 'busy-try-1.png', 'busy-try-2.png'],
+    'new test shot uploaded before the old one could respond');
+  assert.deepEqual(aborted, ['busy-try-1.png'], 'stale test-shot upload cancelled');
+  assert.equal(env.overlay.uploads.inFlight, 2, 'cap still holds after preemption');
+  assert.ok(wireMax <= 2, 'on-the-wire concurrency never exceeded two, saw ' + wireMax);
+
+  // The stale first submission must not commit; open the two live gates.
+  gates.get('busy-ref.png')();
+  gates.get('busy-try-2.png')();
+  await settle();
+  assert.equal(env.overlay.session.lastCommittedGeneration, 2, 'only the last submission commits');
+  assert.ok(env.overlay.committed, 'second pair commits');
+  assert.equal(env.overlay.committed.dims.try.width, 430, 'the newest test shot is on stage');
+  assert.equal(env.stats.liveBitmapCount, 0);
+});
+
+await test('retry after a single-side failure re-uploads only the failed image', async () => {
+  let rejectBad = true;
+  const env = makeEnvironment({
+    rejectUpload: (file) => rejectBad && file && file.name === 'flaky-try.png',
+  });
+  env.chooseFile('ref', goodFile('solid-ref.png'));
+  env.chooseFile('try', goodFile('flaky-try.png'));
+  await settle();
+
+  env.setMarks('ref', refMarks);
+  env.setMarks('try', tryMarks);
+  env.clickApply();
+  await settle();
+  assert.equal(env.overlay.committed, null, 'failed pair does not commit');
+  assert.ok(env.statusText().includes('试拍帧图片无效'));
+  assert.ok(env.statusText().includes('服务端拒绝'));
+  let uploads = env.stats.uploadLog;
+  assert.equal(uploads.filter((n) => n === 'solid-ref.png').length, 1,
+    'healthy reference uploaded once, never retried');
+  assert.equal(uploads.filter((n) => n === 'flaky-try.png').length, 2,
+    'failed test shot uploaded once eagerly and once at submit');
+
+  // The server recovers; retrying re-sends ONLY the failed image.
+  rejectBad = false;
+  env.clickApply();
+  await settle();
+  assert.ok(env.overlay.committed, 'retry commits');
+  uploads = env.stats.uploadLog;
+  assert.equal(uploads.filter((n) => n === 'solid-ref.png').length, 1,
+    'reference still not re-uploaded on retry');
+  assert.equal(uploads.filter((n) => n === 'flaky-try.png').length, 3,
+    'only the previously failed image is re-uploaded');
+});
+
+await test('fixed response delay: discard a previewed test shot, submit another', async () => {
+  // Mirrors the delivery scenario: with a fixed 150 ms server delay, preview a
+  // test shot, discard it, pick another, mark and submit. Record what was
+  // uploaded and whether the submit still had to wait for uploads.
+  const env = makeEnvironment({ fetchDelay: 150 });
+  env.chooseFile('ref', goodFile('delay-ref.png'));
+  env.chooseFile('try', goodFile('delay-try-1.png'));
+  await env.waitForPick('try', 'delay-try-1.png');
+
+  // Discard the first test shot before its validation returns; pick another.
+  env.chooseFile('try', goodFile('delay-try-2.png', 440, 300));
+  await env.waitForPick('try', 'delay-try-2.png');
+  env.setMarks('ref', refMarks);
+  env.setMarks('try', tryMarks);
+
+  env.clickApply();
+  const inFlightAtApply = env.overlay.uploads.inFlight;
+  assert.ok(inFlightAtApply > 0, 'submit happens while uploads are still in flight');
+  assert.ok(env.statusText().includes('正在上传校验'),
+    'submit must wait for the in-flight validation: ' + env.statusText());
+  await settle(400);
+
+  assert.ok(env.overlay.committed, 'pair commits after the in-flight validation');
+  assert.equal(env.overlay.committed.dims.try.width, 440);
+  const uploads = env.stats.uploadLog;
+  assert.deepEqual(uploads, ['delay-ref.png', 'delay-try-1.png', 'delay-try-2.png'],
+    'discarded pick was uploaded eagerly, then the replacement; nothing twice');
+
+  // Submitting the same pair again needs no upload and does not wait.
+  const before = uploads.length;
+  env.clickApply();
+  assert.ok(env.statusText().includes('直接试解码'),
+    'second submit reuses cached validations: ' + env.statusText());
+  await settle(400);
+  assert.equal(env.stats.uploadLog.length, before, 'no further uploads');
   assert.ok(env.statusKind().includes('ok'));
 });
 

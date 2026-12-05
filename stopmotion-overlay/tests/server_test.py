@@ -124,6 +124,42 @@ def test_endpoint_happy_path_and_errors():
     assert resp.status_code == 400
 
 
+def test_validate_delay_slows_response():
+    """A configured VALIDATE_DELAY_MS delays /api/validate responses."""
+    import time
+
+    from app import server
+
+    client = server.create_app().test_client()
+    original = server.VALIDATE_DELAY_MS
+    server.VALIDATE_DELAY_MS = 60
+    try:
+        started = time.monotonic()
+        resp = client.post(
+            "/api/validate",
+            data={"role": "ref", "image": (io.BytesIO(make_png(4, 4)), "d.png")},
+            content_type="multipart/form-data",
+        )
+        elapsed = time.monotonic() - started
+        assert resp.status_code == 200, resp.data
+        assert elapsed >= 0.05, "fixed delay not applied: %.3fs" % elapsed
+    finally:
+        server.VALIDATE_DELAY_MS = original
+
+
+def test_validate_delay_env_var_is_read_at_import():
+    """VALIDATE_DELAY_MS is parsed from the environment when the app starts."""
+    import subprocess
+
+    repo = os.path.join(HERE, "..")
+    code = (
+        "import os; os.environ['VALIDATE_DELAY_MS'] = '7';"
+        "from app import server;"
+        "assert server.VALIDATE_DELAY_MS == 7, server.VALIDATE_DELAY_MS"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=repo, check=True)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in fns:

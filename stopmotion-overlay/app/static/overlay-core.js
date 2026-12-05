@@ -172,6 +172,145 @@
     };
   }
 
+  // Upload-validation coordinator.
+  //
+  // Caches each selection's server-validation result by ENTRY IDENTITY (the
+  // pending-selection object): re-marking or swapping only the other image
+  // reuses the entry's result, while re-picking a file — even the same name —
+  // creates a new entry and is therefore validated afresh.
+  //
+  // At most `maxInFlight` (default 2) upload requests are unsettled at once;
+  // further requests queue. `retain(liveEntries)` declares which entries are
+  // still needed (current picks + the latest in-flight submission). Uploads
+  // for any other entry are cancelled and their slots freed IMMEDIATELY, so a
+  // newer pick's upload can be sent before the cancelled one's response would
+  // have arrived. Entries that are dropped can never become needed again (a
+  // re-pick is a new entry), so cancelling them eagerly is always safe.
+  //
+  // `send(entry, signal)` performs one upload and must resolve with a result
+  // object (merged into {ok:true,...}) or throw {reason}. validate() never
+  // rejects: failures resolve as {ok:false, reason}, cancellations as
+  // {ok:false, canceled:true}. A failed entry is re-uploaded by the next
+  // validate() call, so a retry only re-sends the images that failed.
+  function createUploadCoordinator(options) {
+    const opts = options || {};
+    const maxInFlight = opts.maxInFlight == null ? 2 : opts.maxInFlight;
+    const send = opts.send;
+    if (typeof send !== 'function') {
+      throw new Error('createUploadCoordinator requires a send(entry, signal) function');
+    }
+
+    const records = new Map(); // entry -> record
+    const queue = []; // records waiting for a free in-flight slot
+    let inFlight = 0;
+
+    function validate(entry) {
+      let rec = records.get(entry);
+      if (rec && rec.status === 'ok') return Promise.resolve(rec.result);
+      if (rec && rec.status === 'validating') return rec.promise;
+      rec = {
+        entry,
+        status: 'validating',
+        started: false,
+        settled: false,
+        reason: null,
+        result: null,
+        controller: new AbortController(),
+        promise: null,
+        resolve: null,
+      };
+      rec.promise = new Promise((resolve) => { rec.resolve = resolve; });
+      records.set(entry, rec);
+      queue.push(rec);
+      pump();
+      return rec.promise;
+    }
+
+    function pump() {
+      while (inFlight < maxInFlight && queue.length > 0) {
+        const rec = queue.shift();
+        if (rec.settled) continue; // cancelled while queued
+        start(rec);
+      }
+    }
+
+    function start(rec) {
+      rec.started = true;
+      inFlight += 1;
+      // The upload is sent synchronously: when retain() frees a slot, the
+      // replacement request goes out in the same tick, before the cancelled
+      // request's response could have arrived.
+      let outcome;
+      try {
+        outcome = send(rec.entry, rec.controller.signal);
+      } catch (err) {
+        settle(rec, failureOf(err));
+        return;
+      }
+      Promise.resolve(outcome).then(
+        (result) => settle(rec, Object.assign({ ok: true }, result)),
+        (err) => settle(rec, failureOf(err))
+      );
+    }
+
+    function failureOf(err) {
+      return {
+        ok: false,
+        reason: (err && err.reason) || (err && err.message) || '上传失败',
+      };
+    }
+
+    function settle(rec, outcome) {
+      if (rec.settled) return; // late response after a cancellation
+      rec.settled = true;
+      inFlight -= 1;
+      if (outcome.ok) {
+        rec.status = 'ok';
+        rec.result = outcome;
+      } else {
+        rec.status = 'error';
+        rec.reason = outcome.reason;
+      }
+      rec.resolve(outcome);
+      pump();
+    }
+
+    function cancel(rec) {
+      if (rec.settled) return;
+      rec.settled = true;
+      if (rec.started) {
+        // Free the slot NOW: the aborted request is finished as far as this
+        // page is concerned, so its replacement may be sent at once.
+        inFlight -= 1;
+        try { rec.controller.abort(); } catch (_) { /* best effort */ }
+      }
+      rec.status = 'idle';
+      rec.resolve({ ok: false, canceled: true, reason: '已被更新的选择取代' });
+    }
+
+    function retain(liveEntries) {
+      const live = new Set(liveEntries);
+      Array.from(records.entries()).forEach(([entry, rec]) => {
+        if (live.has(entry)) return;
+        if (rec.status === 'validating') cancel(rec);
+        records.delete(entry); // dead entries can never be needed again
+      });
+      pump();
+    }
+
+    return {
+      validate,
+      retain,
+      get inFlight() { return inFlight; },
+      get queued() { return queue.length; },
+      inspect(entry) {
+        const rec = records.get(entry);
+        if (!rec) return { status: 'idle', reason: null };
+        return { status: rec.status, reason: rec.reason };
+      },
+    };
+  }
+
   // Human-readable Chinese reason text used by the UI.
   const REASON_TEXT_ZH = {
     'missing-marks': '标记不完整：每张图都需要按相同顺序标两个布景点',
@@ -192,6 +331,7 @@
     toCssMatrix,
     createSwapSession,
     createSlotRegistry,
+    createUploadCoordinator,
     REASON_TEXT_ZH,
   };
 });

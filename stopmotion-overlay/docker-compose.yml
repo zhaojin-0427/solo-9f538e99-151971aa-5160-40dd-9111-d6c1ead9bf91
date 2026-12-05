@@ -6,6 +6,10 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    # Demo aid: fixed /api/validate response delay (ms). Raise it (e.g. 800)
+    # to watch the page's two-in-flight upload behaviour on the overlay page.
+    environment:
+      - VALIDATE_DELAY_MS=0
     # Read-only root filesystem: uploads are validated in memory and discarded.
     read_only: true
     tmpfs:

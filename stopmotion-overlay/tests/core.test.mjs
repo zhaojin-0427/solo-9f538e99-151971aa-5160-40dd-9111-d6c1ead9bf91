@@ -176,4 +176,141 @@ function sessionlessBegin() {
   return sessionlessBegin.value;
 }
 
+// ---- upload coordinator (async) ---------------------------------------------
+
+// A send() whose promises are settled manually by the test.
+function manualSend() {
+  const calls = [];
+  const send = (entry, signal) => new Promise((resolve, reject) => {
+    calls.push({ entry, signal, resolve, reject });
+  });
+  return { send, calls };
+}
+
+const asyncTest = async (name, fn) => { await fn(); passed += 1; console.log('  ok -', name); };
+
+await asyncTest('upload coordinator caches per entry and dedupes in-flight requests', async () => {
+  const { send, calls } = manualSend();
+  const up = core.createUploadCoordinator({ maxInFlight: 2, send });
+  const a = { name: 'a' };
+  const b = { name: 'b' };
+
+  const p1 = up.validate(a);
+  const p2 = up.validate(a); // same entry, still in flight: dedupe
+  assert.equal(calls.length, 1, 'in-flight request is reused');
+  calls[0].resolve({ width: 10, height: 8 });
+  const r1 = await p1;
+  const r2 = await p2;
+  assert.ok(r1.ok && r2.ok && r1.width === 10);
+
+  const r3 = await up.validate(a); // settled ok: cached, no new upload
+  assert.ok(r3.ok);
+  assert.equal(calls.length, 1, 'ok result is cached per entry');
+
+  up.validate(b); // a different entry is uploaded separately
+  assert.equal(calls.length, 2);
+  calls[1].resolve({ width: 1, height: 1 });
+  await up.validate(b);
+});
+
+await asyncTest('upload coordinator caps in-flight at two and queues the rest', async () => {
+  const { send, calls } = manualSend();
+  const up = core.createUploadCoordinator({ maxInFlight: 2, send });
+  const entries = [{ n: 1 }, { n: 2 }, { n: 3 }];
+  const pendingAll = entries.map((e) => up.validate(e));
+  assert.equal(calls.length, 2, 'third upload waits for a slot');
+  assert.equal(up.inFlight, 2);
+  assert.equal(up.queued, 1);
+
+  calls[0].resolve({ width: 1, height: 1 });
+  await pendingAll[0];
+  assert.equal(calls.length, 3, 'a freed slot starts the queued upload');
+  assert.equal(up.inFlight, 2);
+
+  calls[1].resolve({ width: 2, height: 2 });
+  calls[2].resolve({ width: 3, height: 3 });
+  await Promise.all(pendingAll);
+  assert.equal(up.inFlight, 0);
+});
+
+await asyncTest('retain cancels dead uploads and frees the slot before they respond', async () => {
+  const { send, calls } = manualSend();
+  const up = core.createUploadCoordinator({ maxInFlight: 2, send });
+  const ref = { name: 'ref' };
+  const oldTry = { name: 'old-try' };
+  const newTry = { name: 'new-try' };
+
+  const pRef = up.validate(ref);
+  const pOld = up.validate(oldTry);
+  assert.equal(up.inFlight, 2);
+  const pNew = up.validate(newTry);
+  assert.equal(calls.length, 2, 'new upload queued while both slots are busy');
+
+  // The next submission only changed the test shot: keep ref + newTry.
+  up.retain([ref, newTry]);
+  assert.equal(calls.length, 3, 'new test shot is sent before the old one responds');
+  assert.ok(calls[1].signal.aborted, 'stale upload is aborted');
+  assert.equal(up.inFlight, 2, 'cap holds: ref + new test shot');
+
+  const rOld = await pOld;
+  assert.ok(!rOld.ok && rOld.canceled, 'cancelled upload resolves as cancelled');
+
+  calls[0].resolve({ width: 4, height: 4 });
+  calls[2].resolve({ width: 6, height: 6 });
+  assert.ok((await pRef).ok);
+  assert.ok((await pNew).ok);
+  assert.equal(up.inFlight, 0);
+});
+
+await asyncTest('a failed entry is re-uploaded on the next validate (retry failed only)', async () => {
+  let attempts = 0;
+  let badAttempts = 0;
+  const up = core.createUploadCoordinator({
+    maxInFlight: 2,
+    send: async (entry) => {
+      attempts += 1;
+      if (entry.fail) {
+        badAttempts += 1;
+        if (badAttempts === 1) throw { reason: '服务端拒绝' };
+      }
+      return { width: 1, height: 1 };
+    },
+  });
+  const good = { name: 'good' };
+  const bad = { name: 'bad', fail: true };
+
+  const rGood = await up.validate(good);
+  const rBad = await up.validate(bad);
+  assert.ok(rGood.ok);
+  assert.ok(!rBad.ok && rBad.reason === '服务端拒绝');
+  assert.equal(attempts, 2);
+
+  // Retry: the healthy entry is cached, only the failed one is re-sent.
+  const rGood2 = await up.validate(good);
+  const rBad2 = await up.validate(bad);
+  assert.ok(rGood2.ok && rBad2.ok);
+  assert.equal(attempts, 3, 'exactly one re-upload for the failed image');
+});
+
+await asyncTest('retain prunes dead entries; a re-pick (new entry) validates afresh', async () => {
+  const { send, calls } = manualSend();
+  const up = core.createUploadCoordinator({ maxInFlight: 2, send });
+  const firstPick = { name: 'same.png' };
+  up.validate(firstPick);
+  calls[0].resolve({ width: 2, height: 2 });
+  const r = await up.validate(firstPick);
+  assert.ok(r.ok);
+  assert.equal(up.inspect(firstPick).status, 'ok');
+
+  up.retain([]); // everything dropped: settled records are pruned
+  assert.equal(up.inspect(firstPick).status, 'idle');
+
+  // Re-picking the same file is a NEW entry object and uploads again.
+  const secondPick = { name: 'same.png' };
+  up.validate(secondPick);
+  assert.equal(calls.length, 2, 'new pick starts a fresh upload');
+  calls[1].resolve({ width: 2, height: 2 });
+  await up.validate(secondPick);
+});
+
 console.log(`\n${passed} core tests passed`);

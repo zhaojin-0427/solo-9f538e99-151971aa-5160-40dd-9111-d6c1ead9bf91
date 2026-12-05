@@ -10,6 +10,15 @@
 //     together (peak 2), always within the cap of three.
 //   * Canvas backing stores are draw targets, not "decoded images", and the
 //     previews are deliberately downscaled.
+//
+// Upload-validation reuse (hard requirement: <= 2 in-flight upload requests):
+//   * Each file pick is a new "entry"; its server-validation result is cached
+//     on the entry, so re-marking or swapping only the other image never
+//     re-uploads it, while re-picking a file (even the same name) does.
+//   * Picks are validated eagerly; the submit path reuses those results and
+//     only uploads what is missing or previously failed.
+//   * When both in-flight slots are busy, uploads for entries the latest
+//     submission no longer needs are cancelled to make room at once.
 
 (function () {
   'use strict';
@@ -33,6 +42,8 @@
     clearTry: document.getElementById('clear-try'),
     marksRef: document.getElementById('marks-ref'),
     marksTry: document.getElementById('marks-try'),
+    uploadStateRef: document.getElementById('upload-state-ref'),
+    uploadStateTry: document.getElementById('upload-state-try'),
     apply: document.getElementById('apply'),
     opacity: document.getElementById('opacity'),
     opacityValue: document.getElementById('opacity-value'),
@@ -48,9 +59,13 @@
   };
 
   // pending[role] = {
-  //   file, width, height (full px), previewScale,
+  //   role, file, width, height (full px), previewScale,
   //   marks: [{x,y} in FULL pixels]
   // }
+  // Each pending object is also the upload-coordinator ENTRY: its identity
+  // keys the cached server-validation result. Re-marking mutates the object
+  // (identity kept, result reused); a new pick creates a new object, so a
+  // re-picked file — even with the same name — is validated afresh.
   const pending = { ref: null, try: null };
   // Committed overlay state (null until first successful swap). The decoded
   // bitmaps are only held long enough to paint the two canvases, then closed;
@@ -160,14 +175,20 @@
         target.height = Math.max(1, Math.round(bitmap.height * scale));
         target.getContext('2d').drawImage(bitmap, 0, 0, target.width, target.height);
         pending[role] = {
+          role,
           file,
           width: bitmap.width,
           height: bitmap.height,
           previewScale: scale,
           marks: [],
         };
+        // The previous pick for this role is dead: cancel its upload if one
+        // is still in flight, then validate the new pick eagerly.
+        refreshUploadRetention();
+        eagerValidate(role, pending[role]);
       } catch (err) {
         pending[role] = null;
+        refreshUploadRetention();
         setStatus(
           reasonText(role === 'ref' ? 'bad-ref-image' : 'bad-try-image', err.message),
           'error'
@@ -177,6 +198,7 @@
         slots.release(token);
         drawPreview(role);
         refreshMarkState(role);
+        paintUploadState(role);
       }
     }, () => mySerial !== previewSerial[role]);
   }
@@ -219,10 +241,14 @@
 
   el.fileRef.addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
+    // Reset the input so re-picking the SAME file fires `change` again: a
+    // re-picked file is a new selection and must be re-validated.
+    e.target.value = '';
     if (file) void loadPreview('ref', file);
   });
   el.fileTry.addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
+    e.target.value = '';
     if (file) void loadPreview('try', file);
   });
 
@@ -234,24 +260,94 @@
     el.layerTry.style.opacity = String(v);
   });
 
-  // ---------- server-side PNG validation ------------------------------------
+  // ---------- server-side PNG validation (cached per pick, <= 2 in flight) --
 
-  async function validateOnServer(file, role) {
+  // One upload request. Resolves with {width, height}; throws {reason} on
+  // network/validation failure. Aborted requests reject like any error — the
+  // coordinator has already settled cancelled records, so it ignores them.
+  async function sendValidation(entry, signal) {
     const fd = new FormData();
-    fd.append('role', role);
-    fd.append('image', file);
+    fd.append('role', entry.role);
+    fd.append('image', entry.file);
+    console.info('[upload] 校验上传开始:', entry.role, entry.file && entry.file.name);
     let resp;
     try {
-      resp = await fetch('/api/validate', { method: 'POST', body: fd });
+      resp = await fetch('/api/validate', { method: 'POST', body: fd, signal });
     } catch (err) {
-      return { ok: false, reason: '网络错误：' + err.message };
+      throw { reason: '网络错误：' + ((err && err.message) || err) };
     }
     let body = {};
     try { body = await resp.json(); } catch (_) { /* non-JSON error page */ }
     if (!resp.ok || !body.ok) {
-      return { ok: false, reason: body.reason || 'HTTP ' + resp.status };
+      throw { reason: body.reason || ('HTTP ' + resp.status) };
     }
-    return { ok: true, width: body.width, height: body.height };
+    console.info('[upload] 校验通过:', entry.role, entry.file && entry.file.name);
+    return { width: body.width, height: body.height };
+  }
+
+  const uploadCoordinator = core.createUploadCoordinator({
+    maxInFlight: 2,
+    send: sendValidation,
+  });
+
+  // Entries the latest in-flight submission still needs. A re-pick replaces
+  // `pending` but must not cancel the submission that is already uploading.
+  let activeGenEntries = null;
+  let swapsInFlight = 0;
+
+  // Keep only the uploads that are still useful: the two current picks plus
+  // the latest in-flight submission's pair. Everything else is cancelled and
+  // its in-flight slot freed immediately.
+  function refreshUploadRetention() {
+    const live = [];
+    if (pending.ref) live.push(pending.ref);
+    if (pending.try) live.push(pending.try);
+    if (activeGenEntries) {
+      live.push(activeGenEntries.ref, activeGenEntries.try);
+    }
+    uploadCoordinator.retain(live);
+  }
+
+  function paintUploadState(role) {
+    const target = role === 'ref' ? el.uploadStateRef : el.uploadStateTry;
+    const state = pending[role];
+    if (!state) {
+      target.textContent = '';
+      target.className = 'upload-state';
+      return;
+    }
+    const info = uploadCoordinator.inspect(state);
+    if (info.status === 'ok') {
+      target.textContent = '服务端校验：通过（重标/换另一张图不再重传）';
+      target.className = 'upload-state ok';
+    } else if (info.status === 'validating') {
+      target.textContent = '服务端校验：上传校验中…';
+      target.className = 'upload-state busy';
+    } else if (info.status === 'error') {
+      target.textContent = '服务端校验：失败（' + (info.reason || '未知原因') + '）';
+      target.className = 'upload-state error';
+    } else {
+      target.textContent = '服务端校验：待上传';
+      target.className = 'upload-state';
+    }
+  }
+
+  // Eager validation right after a pick decodes: by submit time the result is
+  // usually already cached, so "整对换上" rarely waits for uploads. Failures
+  // surface on the panel (and in the status line when no swap is running).
+  function eagerValidate(role, entry) {
+    const promise = uploadCoordinator.validate(entry);
+    paintUploadState(role);
+    promise.then((result) => {
+      if (pending[role] !== entry) return; // a newer pick owns the panel now
+      paintUploadState(role);
+      if (!result.ok && !result.canceled && swapsInFlight === 0) {
+        setStatus(
+          reasonText(role === 'ref' ? 'bad-ref-image' : 'bad-try-image', result.reason),
+          'error'
+        );
+      }
+    });
   }
 
   // ---------- the atomic pair swap ------------------------------------------
@@ -365,110 +461,137 @@
       return;
     }
 
-    setStatus('正在校验两张 PNG 并试解码，旧叠图保留可调…', 'busy');
+    // This submission's pair stays upload-retained until its validation
+    // settles; anything older (discarded picks, superseded submissions) is
+    // cancelled, freeing in-flight slots for what this generation needs.
+    swapsInFlight += 1;
+    const myGenEntries = { ref: refState, try: tryState };
+    activeGenEntries = myGenEntries;
+    refreshUploadRetention();
 
-    // 2) Server-side PNG validation (no local decode involved).
-    const [refResult, tryResult] = await Promise.all([
-      validateOnServer(refFile, 'ref').catch((e) => ({ ok: false, reason: e.message })),
-      validateOnServer(tryFile, 'try').catch((e) => ({ ok: false, reason: e.message })),
-    ]);
-    if (session.isStale(gen)) return; // a newer selection owns the UI now
-    if (!refResult.ok) {
-      setStatus(reasonText('bad-ref-image', refResult.reason), 'error');
-      return;
-    }
-    if (!tryResult.ok) {
-      setStatus(reasonText('bad-try-image', tryResult.reason), 'error');
-      return;
-    }
+    try {
+      const refCached = uploadCoordinator.inspect(refState).status === 'ok';
+      const tryCached = uploadCoordinator.inspect(tryState).status === 'ok';
+      setStatus(
+        refCached && tryCached
+          ? '两张图均已通过校验，直接试解码换上，旧叠图保留可调…'
+          : '正在上传校验两张 PNG 并试解码，旧叠图保留可调…',
+        'busy'
+      );
 
-    // 3) Full-size decodes, serialised through one lock. A bitmap is released
-    //    as soon as it has been painted, so at most the two new bitmaps ever
-    //    coexist (peak 2 <= 3), regardless of how many overlays already exist.
-    const decoded = await withFullDecodeLock(async () => {
-      if (session.isStale(gen)) return null; // superseded before any decode
-      const refDecoded = await decodeCandidate(refFile, 'ref', gen);
-      if (!refDecoded) return null;
-      let tryDecoded;
+      // 2) Server-side PNG validation, reusing this page's cached results:
+      //    an unchanged pick is not re-uploaded; a previously failed one is.
+      const [refResult, tryResult] = await Promise.all([
+        uploadCoordinator.validate(refState),
+        uploadCoordinator.validate(tryState),
+      ]);
+      if (activeGenEntries === myGenEntries) {
+        activeGenEntries = null;
+        refreshUploadRetention();
+      }
+      if (session.isStale(gen)) return; // a newer selection owns the UI now
+      if (refResult.canceled || tryResult.canceled) return; // superseded upload
+      paintUploadState('ref');
+      paintUploadState('try');
+      if (!refResult.ok) {
+        setStatus(reasonText('bad-ref-image', refResult.reason), 'error');
+        return;
+      }
+      if (!tryResult.ok) {
+        setStatus(reasonText('bad-try-image', tryResult.reason), 'error');
+        return;
+      }
+
+      // 3) Full-size decodes, serialised through one lock. A bitmap is released
+      //    as soon as it has been painted, so at most the two new bitmaps ever
+      //    coexist (peak 2 <= 3), regardless of how many overlays already exist.
+      const decoded = await withFullDecodeLock(async () => {
+        if (session.isStale(gen)) return null; // superseded before any decode
+        const refDecoded = await decodeCandidate(refFile, 'ref', gen);
+        if (!refDecoded) return null;
+        let tryDecoded;
+        try {
+          tryDecoded = await decodeCandidate(tryFile, 'try', gen);
+        } catch (err) {
+          refDecoded.bitmap.close();
+          slots.release(refDecoded.token);
+          return { error: err };
+        }
+        if (!tryDecoded) {
+          refDecoded.bitmap.close();
+          slots.release(refDecoded.token);
+          return null;
+        }
+        return { refDecoded, tryDecoded };
+      }, () => session.isStale(gen));
+
+      // `null` means this generation was superseded (skipped or returned stale).
+      if (!decoded) return;
+      if (decoded.error) {
+        if (session.isCurrent(gen)) {
+          const code = decoded.error.overlayRole === 'ref'
+            ? 'bad-ref-image' : 'bad-try-image';
+          setStatus(reasonText(code, decoded.error.message), 'error');
+        }
+        return;
+      }
+
+      const { refDecoded, tryDecoded } = decoded;
+
+      // Re-check after the await boundary: a newer generation may have begun
+      // while these bitmaps were being decoded. Discard and leave the prior
+      // overlay (which lives in the canvases) untouched.
+      if (session.isStale(gen)) {
+        refDecoded.bitmap.close();
+        tryDecoded.bitmap.close();
+        slots.release(refDecoded.token);
+        slots.release(tryDecoded.token);
+        return;
+      }
+
+      // 4) Similarity transform from the four marks.
+      let transform;
       try {
-        tryDecoded = await decodeCandidate(tryFile, 'try', gen);
+        transform = core.computeSimilarity(pair.refMarks, pair.tryMarks);
       } catch (err) {
         refDecoded.bitmap.close();
+        tryDecoded.bitmap.close();
         slots.release(refDecoded.token);
-        return { error: err };
+        slots.release(tryDecoded.token);
+        if (session.isCurrent(gen)) setStatus(err.message, 'error');
+        return;
       }
-      if (!tryDecoded) {
-        refDecoded.bitmap.close();
-        slots.release(refDecoded.token);
-        return null;
-      }
-      return { refDecoded, tryDecoded };
-    }, () => session.isStale(gen));
 
-    // `null` means this generation was superseded (skipped or returned stale).
-    if (!decoded) return;
-    if (decoded.error) {
-      if (session.isCurrent(gen)) {
-        const code = decoded.error.overlayRole === 'ref'
-          ? 'bad-ref-image' : 'bad-try-image';
-        setStatus(reasonText(code, decoded.error.message), 'error');
-      }
-      return;
-    }
-
-    const { refDecoded, tryDecoded } = decoded;
-
-    // Re-check after the await boundary: a newer generation may have begun
-    // while these bitmaps were being decoded. Discard and leave the prior
-    // overlay (which lives in the canvases) untouched.
-    if (session.isStale(gen)) {
+      // 5) Atomic commit: compute the new state, paint both canvases, then close
+      //    the bitmaps and release their slots. The previous overlay needs no
+      //    explicit cleanup because it never held decoded bitmaps.
+      committed = {
+        dims: {
+          ref: { width: refDecoded.width, height: refDecoded.height },
+          try: { width: tryDecoded.width, height: tryDecoded.height },
+        },
+        marks: {
+          ref: pair.refMarks.map((p) => ({ ...p })),
+          try: pair.tryMarks.map((p) => ({ ...p })),
+        },
+        transform,
+      };
+      paintOverlay(refDecoded.bitmap, tryDecoded.bitmap);
       refDecoded.bitmap.close();
       tryDecoded.bitmap.close();
       slots.release(refDecoded.token);
       slots.release(tryDecoded.token);
-      return;
+
+      session.commit(gen);
+      renderCommitted();
+      setStatus(
+        '整对换上成功：缩放 ' + transform.scale.toFixed(4) +
+        ' ×，旋转 ' + transform.degrees.toFixed(2) + '°',
+        'ok'
+      );
+    } finally {
+      swapsInFlight -= 1;
     }
-
-    // 4) Similarity transform from the four marks.
-    let transform;
-    try {
-      transform = core.computeSimilarity(pair.refMarks, pair.tryMarks);
-    } catch (err) {
-      refDecoded.bitmap.close();
-      tryDecoded.bitmap.close();
-      slots.release(refDecoded.token);
-      slots.release(tryDecoded.token);
-      if (session.isCurrent(gen)) setStatus(err.message, 'error');
-      return;
-    }
-
-    // 5) Atomic commit: compute the new state, paint both canvases, then close
-    //    the bitmaps and release their slots. The previous overlay needs no
-    //    explicit cleanup because it never held decoded bitmaps.
-    committed = {
-      dims: {
-        ref: { width: refDecoded.width, height: refDecoded.height },
-        try: { width: tryDecoded.width, height: tryDecoded.height },
-      },
-      marks: {
-        ref: pair.refMarks.map((p) => ({ ...p })),
-        try: pair.tryMarks.map((p) => ({ ...p })),
-      },
-      transform,
-    };
-    paintOverlay(refDecoded.bitmap, tryDecoded.bitmap);
-    refDecoded.bitmap.close();
-    tryDecoded.bitmap.close();
-    slots.release(refDecoded.token);
-    slots.release(tryDecoded.token);
-
-    session.commit(gen);
-    renderCommitted();
-    setStatus(
-      '整对换上成功：缩放 ' + transform.scale.toFixed(4) +
-      ' ×，旋转 ' + transform.degrees.toFixed(2) + '°',
-      'ok'
-    );
   }
 
   el.apply.addEventListener('click', () => { void applySwap(); });
@@ -480,6 +603,9 @@
     get session() { return session; },
     get pending() { return pending; },
     get committed() { return committed; },
+    get uploads() { return uploadCoordinator; },
+    get swapsInFlight() { return swapsInFlight; },
     applySwap,
+    refreshRetention: refreshUploadRetention,
   };
 })();
